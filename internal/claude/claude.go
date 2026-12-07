@@ -1,10 +1,10 @@
-// Package claude runs prompts through the locally installed Claude Code CLI
-// (`claude -p`). Going through Claude Code means meetctl uses the Claude
-// subscription that CLI is logged in with, and needs no API key of its own.
+// Package claude runs prompts through the locally installed Claude Code CLI,
+// using the Claude Agent SDK for Go (github.com/orshih6/claude-agent-sdk-go).
+// Going through Claude Code means meetctl uses the Claude subscription that
+// CLI is logged in with, and needs no API key of its own.
 package claude
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+
+	sdk "github.com/orshih6/claude-agent-sdk-go"
 )
 
 // DefaultModel is the model meetctl asks Claude Code for. "opus" is Claude
@@ -22,7 +25,7 @@ const DefaultModel = "opus"
 // Request is one prompt and the instructions it runs under.
 type Request struct {
 	// System replaces Claude Code's own system prompt for this call, so the
-	// model is a subtitle translator rather than a coding agent.
+	// model does the task asked rather than act as a coding agent.
 	System string
 	// Prompt is the user message.
 	Prompt string
@@ -45,6 +48,9 @@ type CLI struct {
 	Model string
 	// Effort is passed to --effort when set (low, medium, high, ...).
 	Effort string
+
+	// transport replaces the CLI subprocess in tests.
+	transport sdk.Transport
 }
 
 func (c CLI) binary() string {
@@ -64,51 +70,52 @@ func (c CLI) model() string {
 // CheckAvailable returns an error explaining how to install Claude Code if
 // the binary cannot be found.
 func (c CLI) CheckAvailable() error {
-	if _, err := exec.LookPath(c.binary()); err != nil {
-		return fmt.Errorf("%s (Claude Code) not found in PATH; install it from https://claude.com/claude-code and log in once by running `claude`", c.binary())
+	if c.Binary == "" {
+		if _, err := sdk.FindCLI(); err == nil {
+			return nil
+		}
+	} else if _, err := exec.LookPath(c.Binary); err == nil {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("%s (Claude Code) not found in PATH; install it from https://claude.com/claude-code and log in once by running `claude`", c.binary())
 }
 
-// buildArgs returns the claude flags for req. Every flag here keeps the
-// call a plain completion: no tools (so it can never touch files or run
+// options returns the SDK options for req. Every option here keeps the call
+// a plain completion: no tools (so it can never touch files or run
 // commands), no MCP servers, no user/project settings or hooks, and no
-// saved session.
-func (c CLI) buildArgs(req Request) []string {
-	args := []string{
-		"-p",
-		"--model", c.model(),
-		"--output-format", "json",
-		"--tools", "",
-		"--no-session-persistence",
-		"--strict-mcp-config",
-		"--setting-sources", "",
+// saved session. ANTHROPIC_API_KEY is removed so the call is billed to the
+// logged-in subscription even when a key happens to be exported in the
+// shell: meetctl promises not to use API keys, and an exported key would
+// silently take precedence.
+func (c CLI) options(req Request, cwd string, stderr func(string)) (*sdk.Options, error) {
+	o := &sdk.Options{
+		Model:           c.model(),
+		Tools:           []string{},
+		PersistSession:  sdk.Bool(false),
+		StrictMCPConfig: true,
+		SettingSources:  []sdk.SettingSource{},
+		UnsetEnv:        []string{"ANTHROPIC_API_KEY"},
+		Effort:          c.Effort,
+		Cwd:             cwd,
+		Stderr:          stderr,
+		Transport:       c.transport,
+	}
+	if c.Binary != "" {
+		o.CLIPath = c.Binary
 	}
 	if req.System != "" {
-		args = append(args, "--system-prompt", req.System)
+		o.SystemPrompt = sdk.SystemPromptText(req.System)
+	} else {
+		o.SystemPrompt = sdk.SystemPromptPreset{} // Claude Code's own, as `claude -p` gives
 	}
 	if len(req.Schema) > 0 {
-		args = append(args, "--json-schema", string(req.Schema))
-	}
-	if c.Effort != "" {
-		args = append(args, "--effort", c.Effort)
-	}
-	return args
-}
-
-// childEnv is the environment claude runs with. ANTHROPIC_API_KEY is
-// removed so the call is billed to the logged-in subscription even when a
-// key happens to be exported in the shell: meetctl promises not to use
-// API keys, and an exported key would silently take precedence.
-func childEnv() []string {
-	var env []string
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "ANTHROPIC_API_KEY=") {
-			continue
+		var schema map[string]any
+		if err := json.Unmarshal(req.Schema, &schema); err != nil {
+			return nil, fmt.Errorf("invalid schema: %w", err)
 		}
-		env = append(env, kv)
+		o.OutputFormat = map[string]any{"type": "json_schema", "schema": schema}
 	}
-	return env
+	return o, nil
 }
 
 // Complete implements Completer.
@@ -121,77 +128,62 @@ func (c CLI) Complete(ctx context.Context, req Request) (string, error) {
 	}
 	defer os.RemoveAll(dir)
 
-	cmd := exec.CommandContext(ctx, c.binary(), c.buildArgs(req)...)
-	cmd.Dir = dir
-	cmd.Env = childEnv()
-	cmd.Stdin = strings.NewReader(req.Prompt)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	var mu sync.Mutex
+	var stderr []string
+	opts, err := c.options(req, dir, func(line string) {
+		mu.Lock()
+		stderr = append(stderr, line)
+		mu.Unlock()
+	})
+	if err != nil {
+		return "", err
+	}
 
-	runErr := cmd.Run()
+	res, err := sdk.Run(ctx, req.Prompt, opts)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
+	if err != nil {
+		var re *sdk.ResultError
+		if errors.As(err, &re) {
+			// Claude Code explained the failure itself (a usage limit, a
+			// login problem): that beats the exit status.
+			msg := strings.TrimSpace(re.Result)
+			if msg == "" {
+				msg = strings.Join(re.Errors, "; ")
+			}
+			if msg == "" {
+				msg = re.Subtype
+			}
+			hint := ""
+			if sdk.IsAuthError(err) {
+				hint = " (run `claude` once and log in with your Claude account)"
+			}
+			return "", fmt.Errorf("%w: %s%s", errResultReported, msg, hint)
+		}
+		mu.Lock()
+		out := strings.TrimSpace(strings.Join(stderr, "\n"))
+		mu.Unlock()
+		if out != "" {
+			return "", fmt.Errorf("claude: %w: %s", err, tail(out, 400))
+		}
+		return "", fmt.Errorf("claude: %w", err)
+	}
 
-	text, parseErr := parseResult(stdout.Bytes(), len(req.Schema) > 0)
-	if parseErr == nil {
-		return text, nil
+	if len(req.Schema) > 0 {
+		raw, err := sdk.StructuredJSON(res)
+		if err != nil || string(raw) == "null" {
+			return "", errors.New("claude returned no structured output")
+		}
+		return string(raw), nil
 	}
-	if runErr != nil && !errors.Is(parseErr, errResultReported) {
-		return "", fmt.Errorf("claude: %w: %s", runErr, tail(strings.TrimSpace(stderr.String()+"\n"+stdout.String()), 400))
-	}
-	return "", parseErr
+	return res.Result, nil
 }
 
 // errResultReported marks a failure Claude Code itself explained in its
 // result (a usage limit, a login problem), whose message is more useful
 // than the process's exit status.
 var errResultReported = errors.New("claude reported an error")
-
-// result is the part of `claude -p --output-format json` meetctl reads.
-type result struct {
-	Type             string          `json:"type"`
-	Subtype          string          `json:"subtype"`
-	IsError          bool            `json:"is_error"`
-	Result           string          `json:"result"`
-	StructuredOutput json.RawMessage `json:"structured_output"`
-}
-
-// parseResult extracts the reply from claude's JSON output: the structured
-// output when a schema was requested, the result text otherwise.
-func parseResult(data []byte, structured bool) (string, error) {
-	data = bytes.TrimSpace(data)
-	if len(data) == 0 {
-		return "", errors.New("claude printed nothing")
-	}
-
-	var r result
-	if err := json.Unmarshal(data, &r); err != nil {
-		return "", fmt.Errorf("parsing claude output: %w: %s", err, tail(string(data), 200))
-	}
-
-	if r.IsError || (r.Subtype != "" && r.Subtype != "success") {
-		msg := strings.TrimSpace(r.Result)
-		if msg == "" {
-			msg = r.Subtype
-		}
-		hint := ""
-		lower := strings.ToLower(msg)
-		if strings.Contains(lower, "login") || strings.Contains(lower, "api key") || strings.Contains(lower, "authenticat") {
-			hint = " (run `claude` once and log in with your Claude account)"
-		}
-		return "", fmt.Errorf("%w: %s%s", errResultReported, msg, hint)
-	}
-
-	if structured {
-		if len(r.StructuredOutput) == 0 || string(r.StructuredOutput) == "null" {
-			return "", errors.New("claude returned no structured output")
-		}
-		return string(r.StructuredOutput), nil
-	}
-	return r.Result, nil
-}
 
 // tail keeps the last n characters of s, which is where a CLI's error
 // usually is. It counts runes so a Cyrillic message is never cut mid-letter.
