@@ -95,10 +95,13 @@ func (c CLI) options(req Request, cwd string, stderr func(string)) (*sdk.Options
 		StrictMCPConfig: true,
 		SettingSources:  []sdk.SettingSource{},
 		UnsetEnv:        []string{"ANTHROPIC_API_KEY"},
-		Effort:          c.Effort,
-		Cwd:             cwd,
-		Stderr:          stderr,
-		Transport:       c.transport,
+		// Under launchd or cron no shell exports the setup-token: read it
+		// from its file. An exported token or CLAUDE_CONFIG_DIR wins.
+		OAuthTokenFile: sdk.DefaultOAuthTokenFile,
+		Effort:         c.Effort,
+		Cwd:            cwd,
+		Stderr:         stderr,
+		Transport:      c.transport,
 	}
 	if c.Binary != "" {
 		o.CLIPath = c.Binary

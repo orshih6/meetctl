@@ -3,7 +3,7 @@ module github.com/orshih6/meetctl
 go 1.24
 
 require (
-	github.com/orshih6/claude-agent-sdk-go v0.3.1
+	github.com/orshih6/claude-agent-sdk-go v0.5.0
 	github.com/spf13/cobra v1.10.2
 )
 
